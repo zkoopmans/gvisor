@@ -40,3 +40,36 @@ go_test(
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
+
+go_test(
+    name = "benchmark_test",
+    size = "large",
+    srcs = [
+        "bench_test.go",
+        "density_bench_test.go",
+    ],
+    args = [
+        "-test.bench=.",
+        "-test.run=^$$",
+        "-test.benchtime=30x",
+        "-test.v",
+        "--test_platforms=systrap",
+    ],
+    data = [
+        "//:release",
+    ],
+    tags = [
+        "manual",
+        "notap",
+    ],
+    deps = [
+        ":client",
+        "//pkg/log",
+        "//pkg/test/testutil",
+        "//runsc/config",
+        "//runsc/container",
+        "//runsc/flag",
+        "//runsc/specutils",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
