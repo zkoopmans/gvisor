@@ -19,6 +19,7 @@ package client
 import (
 	"context"
 	"fmt"
+	"os"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
@@ -217,6 +218,75 @@ func (c *Client) KillContainer(ctx context.Context, cont *container.Container, o
 	default:
 		if err := cont.SignalContainer(opts.Signal, opts.All); err != nil {
 			return fmt.Errorf("signaling container %q: %w", cont.ID, err)
+		}
+	}
+	return nil
+}
+
+// DeleteOpts configures container deletion.
+type DeleteOpts struct {
+	// Force deletes the container even if it is running, and ignores a
+	// container that does not exist.
+	Force bool
+}
+
+// Delete destroys the container with the given ID and the resources it holds.
+func (c *Client) Delete(ctx context.Context, id string, opts DeleteOpts) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cont, err := c.Load(ctx, id, container.LoadOpts{})
+	if err != nil {
+		if os.IsNotExist(err) && opts.Force {
+			return nil
+		}
+		return fmt.Errorf("loading container %q: %w", id, err)
+	}
+	return c.DeleteContainer(ctx, cont, opts)
+}
+
+// DeleteContainer is Delete for a caller that already holds a loaded
+// container. cont must not have been loaded with LoadOpts.ReadOnly.
+func (c *Client) DeleteContainer(ctx context.Context, cont *container.Container, opts DeleteOpts) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if cont == nil {
+		return fmt.Errorf("container is nil")
+	}
+	if !opts.Force && cont.Status != container.Created && cont.Status != container.Stopped {
+		if err := c.requireForce(cont); err != nil {
+			return err
+		}
+	}
+	if err := cont.Destroy(); err != nil {
+		return fmt.Errorf("destroying container %q: %w", cont.ID, err)
+	}
+	return nil
+}
+
+// requireForce returns an error unless the target is a sandbox with no root
+// container and no containers running.
+func (c *Client) requireForce(cont *container.Container) error {
+	if cont.Sandbox == nil || !cont.Sandbox.NoRootContainer || !cont.Sandbox.IsRootContainer(cont.ID) {
+		return fmt.Errorf("cannot delete container %q that is not stopped without force", cont.ID)
+	}
+	containers, err := container.LoadSandbox(c.conf.RootDir, cont.Sandbox.ID, container.LoadOpts{ReadOnly: true})
+	if err != nil {
+		return fmt.Errorf("loading containers of sandbox %q: %w", cont.Sandbox.ID, err)
+	}
+	for _, sc := range containers {
+		if sc.ID == cont.ID {
+			continue
+		}
+		// LoadSandbox does not refresh the status.
+		if sc.Status == container.Running {
+			if err := sc.CheckStopped(); err != nil {
+				return fmt.Errorf("checking status of container %q: %w", sc.ID, err)
+			}
+		}
+		if sc.Status == container.Running || sc.Status == container.Paused {
+			return fmt.Errorf("cannot delete sandbox %q while container %q is running without force", cont.Sandbox.ID, sc.ID)
 		}
 	}
 	return nil

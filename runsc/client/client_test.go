@@ -16,7 +16,9 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -24,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
+	"gvisor.dev/gvisor/runsc/sandbox"
 )
 
 func TestClientNew(t *testing.T) {
@@ -195,5 +198,68 @@ func TestClientKillOptsValidation(t *testing.T) {
 
 	if err := c.KillContainer(ctx, nil, KillOpts{}); err == nil {
 		t.Errorf("KillContainer(nil) = nil, want error")
+	}
+}
+
+func writeStateFile(t *testing.T, rootDir, sbID, cid string, status container.Status) {
+	t.Helper()
+	path := filepath.Join(rootDir, fmt.Sprintf("%s_sandbox:%s.state", cid, sbID))
+	state := fmt.Sprintf(`{"id":%q,"status":%q,"sandbox":{"id":%q,"noRootContainer":true}}`, cid, status, sbID)
+	if err := os.WriteFile(path, []byte(state), 0644); err != nil {
+		t.Fatalf("error writing state file %q: %v", path, err)
+	}
+}
+
+// TestClientDeleteRunningRequiresForce checks that deleting a running
+// container needs Force, except for a sandbox with no containers running.
+func TestClientDeleteRunningRequiresForce(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		noRootContainer bool
+		// subcontainers holds the status of each container in the sandbox.
+		subcontainers []container.Status
+		wantErr       bool
+	}{
+		{name: "regular container", wantErr: true},
+		{name: "empty sandbox", noRootContainer: true},
+		{name: "created container", noRootContainer: true, subcontainers: []container.Status{container.Created}},
+		{name: "stopped container", noRootContainer: true, subcontainers: []container.Status{container.Stopped}},
+		{name: "paused container", noRootContainer: true, subcontainers: []container.Status{container.Stopped, container.Paused}, wantErr: true},
+		// No sandbox process backs these state files, so the refresh marks the
+		// container stopped.
+		{name: "stale running container", noRootContainer: true, subcontainers: []container.Status{container.Running}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir := t.TempDir()
+			const sbID = "sandbox"
+			writeStateFile(t, rootDir, sbID, sbID, container.Running)
+			for i, status := range tc.subcontainers {
+				writeStateFile(t, rootDir, sbID, fmt.Sprintf("cont%d", i), status)
+			}
+
+			c := &container.Container{
+				ID:     sbID,
+				Status: container.Running,
+				Sandbox: &sandbox.Sandbox{
+					ID:              sbID,
+					NoRootContainer: tc.noRootContainer,
+				},
+			}
+			err := NewFromRootDir(rootDir).requireForce(c)
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Errorf("requireForce() = %v, wantErr: %t", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestClientDeleteNonExistent(t *testing.T) {
+	c := NewFromRootDir(t.TempDir())
+	ctx := context.Background()
+	if err := c.Delete(ctx, "nonexistent", DeleteOpts{}); err == nil {
+		t.Errorf("Delete() without Force: want error, got nil")
+	}
+	if err := c.Delete(ctx, "nonexistent", DeleteOpts{Force: true}); err != nil {
+		t.Errorf("Delete() with Force: got %v, want nil", err)
 	}
 }

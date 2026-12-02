@@ -31,6 +31,7 @@ go_test(
         "//pkg/abi/linux",
         "//runsc/config",
         "//runsc/container",
+        "//runsc/sandbox",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
