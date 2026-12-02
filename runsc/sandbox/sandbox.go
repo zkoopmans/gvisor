@@ -1905,6 +1905,47 @@ func SandboxUserGroupIDs(spec *specs.Spec) (uint32, uint32) {
 	return uid, gid
 }
 
+// DetectChild marks the sandbox process as a child of the current process if
+// it is one. A loaded Sandbox does not know who started its process; a
+// process that keeps running after it created sandboxes and later loads them
+// again is still their parent, and must wait for them to reap them and to
+// learn their exit status.
+func (s *Sandbox) DetectChild() {
+	if s.child {
+		return
+	}
+	pid := int(s.Pid.Load())
+	if pid <= 0 {
+		return
+	}
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return
+	}
+	// The command name in parentheses may contain spaces; the fields of
+	// interest follow the closing parenthesis.
+	rest := string(stat)
+	if i := strings.LastIndexByte(rest, ')'); i >= 0 {
+		rest = rest[i+1:]
+	}
+	fields := strings.Fields(rest)
+	// After the parenthesis: state, ppid, ...
+	if len(fields) < 2 {
+		return
+	}
+	ppid, err := strconv.Atoi(fields[1])
+	if err != nil || ppid != os.Getpid() {
+		return
+	}
+	// Make sure the PID was not reused by an unrelated process.
+	pidfd, err := specutils.OpenProcess(pid, s.PidIdentity)
+	if err != nil {
+		return
+	}
+	unix.Close(pidfd)
+	s.child = true
+}
+
 // Wait waits for the containerized process to exit, and returns its WaitStatus.
 func (s *Sandbox) Wait(cid string) (unix.WaitStatus, error) {
 	log.Debugf("Waiting for container %q in sandbox %q", cid, s.ID)
@@ -3210,7 +3251,16 @@ func (s *Sandbox) waitForStopped() error {
 		}
 		// The sandbox process is a child of the current process,
 		// so we can wait on it to terminate and collect its zombie.
-		if _, err := unix.Wait4(int(pid), &s.status, 0, nil); err != nil {
+		_, err := unix.Wait4(int(pid), &s.status, 0, nil)
+		if err == unix.ECHILD {
+			// Another Sandbox for the same process in this process
+			// reaped it first. The process is gone, and its exit
+			// status is not available through this Sandbox.
+			s.child = false
+			s.Pid.Store(0)
+			return nil
+		}
+		if err != nil {
 			return fmt.Errorf("error waiting the sandbox process: %v", err)
 		}
 		s.Pid.Store(0)

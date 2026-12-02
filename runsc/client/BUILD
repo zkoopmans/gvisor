@@ -9,12 +9,16 @@ go_library(
     name = "client",
     srcs = [
         "client.go",
+        "lifecycle.go",
     ],
     visibility = ["//visibility:public"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/state/statefile",
         "//runsc/config",
         "//runsc/container",
+        "//runsc/sandbox",
+        "//runsc/specutils",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
