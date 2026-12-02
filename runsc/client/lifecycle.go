@@ -16,7 +16,9 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -89,6 +91,7 @@ func (c *Client) Create(ctx context.Context, id string, opts CreateOpts) (*conta
 	if err != nil {
 		return nil, fmt.Errorf("creating container %q: %w", id, err)
 	}
+	c.adopt(cont)
 	return cont, nil
 }
 
@@ -97,10 +100,11 @@ func (c *Client) Start(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	cont, err := c.Load(ctx, id, container.LoadOpts{})
+	cont, done, err := c.acquire(ctx, id)
 	if err != nil {
-		return fmt.Errorf("loading container %q: %w", id, err)
+		return err
 	}
+	defer done()
 	return c.StartContainer(ctx, cont)
 }
 
@@ -122,10 +126,11 @@ func (c *Client) Wait(ctx context.Context, id string) (unix.WaitStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	cont, err := c.Load(ctx, id, container.LoadOpts{})
+	cont, done, err := c.acquire(ctx, id)
 	if err != nil {
-		return 0, fmt.Errorf("loading container %q: %w", id, err)
+		return 0, err
 	}
+	defer done()
 	return c.WaitContainer(ctx, cont)
 }
 
@@ -161,10 +166,11 @@ func (c *Client) Checkpoint(ctx context.Context, id string, opts CheckpointOpts)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	cont, err := c.Load(ctx, id, container.LoadOpts{})
+	cont, done, err := c.acquire(ctx, id)
 	if err != nil {
-		return fmt.Errorf("loading container %q: %w", id, err)
+		return err
 	}
+	defer done()
 	return c.CheckpointContainer(ctx, cont, opts)
 }
 
@@ -218,23 +224,29 @@ func (c *Client) Restore(ctx context.Context, id string, opts RestoreOpts) (*con
 	if opts.ImagePath == "" {
 		return nil, fmt.Errorf("ImagePath must be set")
 	}
-	cont, err := c.Load(ctx, id, container.LoadOpts{})
+	cont, done, err := c.acquire(ctx, id)
 	if err != nil {
-		if !os.IsNotExist(err) {
-			return nil, fmt.Errorf("loading container %q: %w", id, err)
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
 		}
+		c.forget(id)
 		copts := opts.Create
 		copts.CheckpointDirPath = opts.ImagePath
-		if cont, err = c.Create(ctx, id, copts); err != nil {
+		if _, err := c.Create(ctx, id, copts); err != nil {
+			return nil, err
+		}
+		if cont, done, err = c.acquire(ctx, id); err != nil {
 			return nil, err
 		}
 	}
+	defer done()
 	directIO := sandbox.DirectIOAuto
 	if opts.Direct {
 		directIO = sandbox.DirectIOOn
 	}
 	if err := cont.Restore(c.conf, opts.ImagePath, directIO, false /* background */, nil /* networkArgs */); err != nil {
 		cont.Destroy()
+		c.forget(id)
 		return nil, fmt.Errorf("restoring container %q: %w", id, err)
 	}
 	return cont, nil

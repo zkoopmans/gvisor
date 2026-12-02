@@ -8,6 +8,7 @@ package(
 go_library(
     name = "client",
     srcs = [
+        "cache.go",
         "client.go",
         "lifecycle.go",
     ],

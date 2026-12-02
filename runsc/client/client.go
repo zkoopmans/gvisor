@@ -18,8 +18,10 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"os"
+	"io/fs"
+	"sync"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
@@ -31,6 +33,10 @@ import (
 // Client provides programmatic access to containers managed in a runsc root directory.
 type Client struct {
 	conf *config.Config
+
+	// mu protects handles. handles is nil unless the Client is cached.
+	mu      sync.Mutex
+	handles map[string]*handle
 }
 
 // New creates a new Client configured with the specified Config.
@@ -79,13 +85,29 @@ func (c *Client) List(ctx context.Context) ([]container.FullID, error) {
 }
 
 // State returns the OCI state metadata for the container with the given ID.
+// A cached Client refreshes the status of its cached container from the
+// sandbox instead of reading the state file.
 func (c *Client) State(ctx context.Context, id string) (specs.State, error) {
 	if err := ctx.Err(); err != nil {
 		return specs.State{}, err
 	}
-	cont, err := c.Load(ctx, id, container.LoadOpts{ReadOnly: true})
+	if c.handles == nil {
+		cont, err := c.Load(ctx, id, container.LoadOpts{ReadOnly: true})
+		if err != nil {
+			return specs.State{}, fmt.Errorf("loading container %q: %w", id, err)
+		}
+		return cont.State(), nil
+	}
+	cont, done, err := c.acquire(ctx, id)
 	if err != nil {
-		return specs.State{}, fmt.Errorf("loading container %q: %w", id, err)
+		return specs.State{}, err
+	}
+	defer done()
+	switch cont.Status {
+	case container.Created, container.Running:
+		if err := cont.CheckStopped(); err != nil {
+			return specs.State{}, fmt.Errorf("checking container %q: %w", id, err)
+		}
 	}
 	return cont.State(), nil
 }
@@ -104,25 +126,21 @@ func (c *Client) Spec(ctx context.Context, id string) (*specs.Spec, error) {
 
 // Pause pauses the container with the given ID.
 func (c *Client) Pause(ctx context.Context, id string) error {
-	if err := ctx.Err(); err != nil {
+	cont, done, err := c.acquire(ctx, id)
+	if err != nil {
 		return err
 	}
-	cont, err := c.Load(ctx, id, container.LoadOpts{})
-	if err != nil {
-		return fmt.Errorf("loading container %q: %w", id, err)
-	}
+	defer done()
 	return cont.Pause()
 }
 
 // Resume resumes the container with the given ID.
 func (c *Client) Resume(ctx context.Context, id string) error {
-	if err := ctx.Err(); err != nil {
+	cont, done, err := c.acquire(ctx, id)
+	if err != nil {
 		return err
 	}
-	cont, err := c.Load(ctx, id, container.LoadOpts{})
-	if err != nil {
-		return fmt.Errorf("loading container %q: %w", id, err)
-	}
+	defer done()
 	return cont.Resume()
 }
 
@@ -186,10 +204,11 @@ func (c *Client) Kill(ctx context.Context, id string, opts KillOpts) error {
 	if err := opts.Validate(); err != nil {
 		return err
 	}
-	cont, err := c.Load(ctx, id, container.LoadOpts{})
+	cont, done, err := c.acquire(ctx, id)
 	if err != nil {
-		return fmt.Errorf("loading container %q: %w", id, err)
+		return err
 	}
+	defer done()
 	return c.KillContainer(ctx, cont, opts)
 }
 
@@ -235,14 +254,20 @@ func (c *Client) Delete(ctx context.Context, id string, opts DeleteOpts) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	cont, err := c.Load(ctx, id, container.LoadOpts{})
+	cont, done, err := c.acquire(ctx, id)
 	if err != nil {
-		if os.IsNotExist(err) && opts.Force {
+		c.forgetIfGone(id, err)
+		if errors.Is(err, fs.ErrNotExist) && opts.Force {
 			return nil
 		}
-		return fmt.Errorf("loading container %q: %w", id, err)
+		return err
 	}
-	return c.DeleteContainer(ctx, cont, opts)
+	defer done()
+	err = c.DeleteContainer(ctx, cont, opts)
+	if err == nil {
+		c.forget(id)
+	}
+	return err
 }
 
 // DeleteContainer is Delete for a caller that already holds a loaded

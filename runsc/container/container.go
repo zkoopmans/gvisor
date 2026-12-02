@@ -1568,6 +1568,19 @@ func (c *Container) modify(fn func() error) error {
 	return c.saveLocked()
 }
 
+// Refresh sets the fields of c that other runsc processes may have changed
+// since c was loaded or last saved to their saved values. It is for callers
+// that keep a loaded container across operations; a container loaded for a
+// single operation does not need it.
+func (c *Container) Refresh() error {
+	c.requireAllowWrite()
+	if err := c.Saver.lock(); err != nil {
+		return err
+	}
+	defer c.Saver.UnlockOrDie()
+	return c.reloadLocked()
+}
+
 // reloadLocked sets the fields of c that runsc commands change after the
 // container is created to their saved values. Other saved fields are only
 // changed by the process that created the container, or only in memory, such
