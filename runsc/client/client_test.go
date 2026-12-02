@@ -17,8 +17,11 @@ package client
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
 )
@@ -95,6 +98,9 @@ func TestClientPauseResumeStateNonExistent(t *testing.T) {
 	if _, err := c.Spec(ctx, "nonexistent"); err == nil {
 		t.Errorf("Spec() expected error for nonexistent container, got nil")
 	}
+	if err := c.Kill(ctx, "nonexistent", KillOpts{}); err == nil || !strings.Contains(err.Error(), `loading container "nonexistent"`) {
+		t.Errorf("Kill() expected loading error for nonexistent container, got %v", err)
+	}
 }
 
 func TestClientListEmpty(t *testing.T) {
@@ -133,5 +139,61 @@ func TestClientContextCancellation(t *testing.T) {
 	_, err = c.List(ctx)
 	if err != context.Canceled {
 		t.Errorf("List() with canceled context: got %v, want %v", err, context.Canceled)
+	}
+
+	if err := c.Kill(ctx, "any-id", KillOpts{}); err != context.Canceled {
+		t.Errorf("Kill() with canceled context: got %v, want %v", err, context.Canceled)
+	}
+	if err := c.KillContainer(ctx, &container.Container{ID: "any-id"}, KillOpts{}); err != context.Canceled {
+		t.Errorf("KillContainer() with canceled context: got %v, want %v", err, context.Canceled)
+	}
+}
+
+func TestClientKillOptsValidation(t *testing.T) {
+	ctx := context.Background()
+	c := New(nil)
+	// A container that was never started: signal delivery to it fails with
+	// a status error, which is distinct from every validation error.
+	cont := &container.Container{ID: "fake"}
+
+	for _, tc := range []struct {
+		name    string
+		opts    KillOpts
+		wantErr string
+	}{
+		{name: "all+pid", opts: KillOpts{All: true, PID: 1}, wantErr: "at most one of"},
+		{name: "all+pgid", opts: KillOpts{All: true, PGID: 1}, wantErr: "at most one of"},
+		{name: "pid+pgid", opts: KillOpts{PID: 1, PGID: 1}, wantErr: "at most one of"},
+		{name: "negative pid", opts: KillOpts{PID: -1}, wantErr: "invalid pid"},
+		{name: "negative pgid", opts: KillOpts{PGID: -1}, wantErr: "invalid pgid"},
+		{name: "negative signal", opts: KillOpts{Signal: -1}, wantErr: "invalid signal"},
+		{name: "signal too large", opts: KillOpts{Signal: unix.Signal(linux.SignalMaximum + 1)}, wantErr: "invalid signal"},
+		// Valid options reach signal delivery, which fails on the status
+		// with a message that names the targeted kind of process.
+		{name: "init", opts: KillOpts{Signal: unix.SIGTERM}, wantErr: "cannot signal container"},
+		{name: "signal 0", opts: KillOpts{}, wantErr: "cannot signal container"},
+		{name: "all", opts: KillOpts{All: true, Signal: unix.SIGKILL}, wantErr: "cannot signal container"},
+		{name: "pid", opts: KillOpts{PID: 1, Signal: unix.SIGKILL}, wantErr: "cannot signal a process inside"},
+		{name: "pgid", opts: KillOpts{PGID: 1, Signal: unix.SIGKILL}, wantErr: "cannot signal a process group inside"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := c.KillContainer(ctx, cont, tc.opts)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("KillContainer(%+v) = %v, want error containing %q", tc.opts, err, tc.wantErr)
+			}
+			// Kill validates before it loads the container, so invalid
+			// options fail the same way for an ID that does not exist.
+			if strings.HasPrefix(tc.wantErr, "cannot signal") {
+				return
+			}
+			err = c.Kill(ctx, "nonexistent", tc.opts)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("Kill(%+v) = %v, want error containing %q", tc.opts, err, tc.wantErr)
+			}
+		})
+	}
+
+	if err := c.KillContainer(ctx, nil, KillOpts{}); err == nil {
+		t.Errorf("KillContainer(nil) = nil, want error")
 	}
 }

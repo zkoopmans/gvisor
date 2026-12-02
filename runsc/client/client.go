@@ -21,6 +21,8 @@ import (
 	"fmt"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
 )
@@ -58,7 +60,8 @@ func (c *Client) Config() *config.Config {
 	return c.conf
 }
 
-// Load loads a container by ID from the root directory.
+// Load loads a container by ID from the root directory. A container loaded
+// with LoadOpts.ReadOnly may only be passed to methods that do not change it.
 func (c *Client) Load(ctx context.Context, id string, opts container.LoadOpts) (*container.Container, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -120,4 +123,101 @@ func (c *Client) Resume(ctx context.Context, id string) error {
 		return fmt.Errorf("loading container %q: %w", id, err)
 	}
 	return cont.Resume()
+}
+
+// KillOpts configures signal delivery to a container.
+//
+// At most one of All, PID, and PGID may be set. If none is set, the signal is
+// delivered to the container's init process.
+type KillOpts struct {
+	// Signal is the signal to deliver. Signal 0 delivers nothing and only
+	// checks that the target exists; for a container in the Created state
+	// it reports success without checking anything.
+	Signal unix.Signal
+
+	// All delivers the signal to all processes in the container.
+	All bool
+
+	// PID delivers the signal to the process with this PID in the sandbox's
+	// root PID namespace.
+	PID int32
+
+	// PGID delivers the signal to all processes in the process group with
+	// this PGID in the sandbox's root PID namespace.
+	PGID int32
+}
+
+// Validate returns an error if the options cannot be delivered. Kill and
+// KillContainer call it before they act on the options.
+func (o KillOpts) Validate() error {
+	if o.Signal < 0 || o.Signal > linux.SignalMaximum {
+		return fmt.Errorf("invalid signal %d", o.Signal)
+	}
+	if o.PID < 0 {
+		return fmt.Errorf("invalid pid %d", o.PID)
+	}
+	if o.PGID < 0 {
+		return fmt.Errorf("invalid pgid %d", o.PGID)
+	}
+	modes := 0
+	if o.All {
+		modes++
+	}
+	if o.PID != 0 {
+		modes++
+	}
+	if o.PGID != 0 {
+		modes++
+	}
+	if modes > 1 {
+		return fmt.Errorf("at most one of all, pid, and pgid may be set")
+	}
+	return nil
+}
+
+// Kill delivers a signal to the container with the given ID, or to a process
+// or process group in it. ctx is checked before the container is loaded; the
+// signal delivery itself does not stop when ctx is canceled.
+func (c *Client) Kill(ctx context.Context, id string, opts KillOpts) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := opts.Validate(); err != nil {
+		return err
+	}
+	cont, err := c.Load(ctx, id, container.LoadOpts{})
+	if err != nil {
+		return fmt.Errorf("loading container %q: %w", id, err)
+	}
+	return c.KillContainer(ctx, cont, opts)
+}
+
+// KillContainer is Kill for a caller that already holds a loaded container.
+// cont must not have been loaded with LoadOpts.ReadOnly. ctx is checked on
+// entry; the signal delivery itself does not stop when ctx is canceled.
+func (c *Client) KillContainer(ctx context.Context, cont *container.Container, opts KillOpts) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if cont == nil {
+		return fmt.Errorf("container is nil")
+	}
+	if err := opts.Validate(); err != nil {
+		return err
+	}
+	switch {
+	case opts.PID != 0:
+		if err := cont.SignalProcess(opts.Signal, opts.PID); err != nil {
+			return fmt.Errorf("signaling pid %d in container %q: %w", opts.PID, cont.ID, err)
+		}
+	case opts.PGID != 0:
+		if err := cont.SignalProcessGroup(opts.Signal, opts.PGID); err != nil {
+			return fmt.Errorf("signaling process group %d in container %q: %w", opts.PGID, cont.ID, err)
+		}
+	default:
+		if err := cont.SignalContainer(opts.Signal, opts.All); err != nil {
+			return fmt.Errorf("signaling container %q: %w", cont.ID, err)
+		}
+	}
+	return nil
 }

@@ -16,6 +16,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -205,11 +206,8 @@ func TestDeleteBootingSandbox(t *testing.T) {
 func TestKillBootingSandbox(t *testing.T) {
 	checkTeardownBootingSandbox(t, func(conf *config.Config, f *flag.FlagSet) error {
 		k := Kill{}
-		c, err := k.loadContainer(conf, f, container.LoadOpts{})
-		if err != nil {
-			return err
-		}
-		return c.SignalContainer(unix.SIGKILL, false)
+		f.Parse([]string{f.Arg(0), "KILL"})
+		return k.execute(context.Background(), f, conf)
 	})
 }
 

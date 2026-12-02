@@ -23,6 +23,7 @@ import (
 	"github.com/google/subcommands"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/runsc/client"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
@@ -69,34 +70,19 @@ func (k *Kill) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs.S
 }
 
 // Execute implements subcommands.Command.Execute.
-func (k *Kill) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
+func (k *Kill) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
 	if f.NArg() == 0 || f.NArg() > 2 {
 		f.Usage()
 		return subcommands.ExitUsageError
 	}
-
 	conf := args[0].(*config.Config)
+	if err := k.execute(ctx, f, conf); err != nil {
+		util.Fatalf("%v", err)
+	}
+	return subcommands.ExitSuccess
+}
 
-	// Validate that at most one targeting mode is used.
-	modes := 0
-	if k.all {
-		modes++
-	}
-	if k.pid != 0 {
-		modes++
-	}
-	if k.pgid != 0 {
-		modes++
-	}
-	if modes > 1 {
-		util.Fatalf("it is invalid to specify more than one of --all, --pid, and --pgid")
-	}
-
-	c, err := k.loadContainer(conf, f, container.LoadOpts{})
-	if err != nil {
-		util.Fatalf("loading container: %v", err)
-	}
-
+func (k *Kill) execute(ctx context.Context, f *flag.FlagSet, conf *config.Config) error {
 	// The OCI command-line spec says that the signal should be specified
 	// via a flag, but runc (and things that call runc) pass it as an
 	// argument.
@@ -104,26 +90,25 @@ func (k *Kill) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	if signal == "" {
 		signal = "TERM"
 	}
-
 	sig, err := parseSignal(signal)
 	if err != nil {
-		util.Fatalf("%v", err)
+		return err
+	}
+	opts := client.KillOpts{
+		Signal: sig,
+		All:    k.all,
+		PID:    int32(k.pid),
+		PGID:   int32(k.pgid),
+	}
+	if err := opts.Validate(); err != nil {
+		return err
 	}
 
-	if k.pid != 0 {
-		if err := c.SignalProcess(sig, int32(k.pid)); err != nil {
-			util.Fatalf("failed to signal pid %d: %v", k.pid, err)
-		}
-	} else if k.pgid != 0 {
-		if err := c.SignalProcessGroup(sig, int32(k.pgid)); err != nil {
-			util.Fatalf("failed to signal process group %d: %v", k.pgid, err)
-		}
-	} else {
-		if err := c.SignalContainer(sig, k.all); err != nil {
-			util.Fatalf("%v", err)
-		}
+	c, err := k.loadContainer(conf, f, container.LoadOpts{})
+	if err != nil {
+		return fmt.Errorf("loading container: %w", err)
 	}
-	return subcommands.ExitSuccess
+	return client.New(conf).KillContainer(ctx, c, opts)
 }
 
 func parseSignal(s string) (unix.Signal, error) {
